@@ -24,8 +24,9 @@ import {
   deleteUserAuthCredentials
 } from "./lib/firestoreService";
 import { deleteFileFromStorage, uploadProfilePhoto } from "./lib/storageService";
+import { supabase } from "./lib/supabaseClient";
 
-const APP_VERSION = "3.4.0";
+const APP_VERSION = "3.5.0";
 
 function normalizeStudent(student: Partial<Student> | null | undefined): Student {
   return {
@@ -649,39 +650,53 @@ export default function App() {
     subject: string,
     noteId: string
   ) => {
-    // Find the note to get its storagePath/pdfUrl for deletion
     const targetStudent = students.find((s) => s.id === studentId);
-    if (targetStudent) {
-      const subjectNotes = targetStudent.notes[subject] || [];
-      const noteToDelete = subjectNotes.find((n) => n.id === noteId);
-      if (noteToDelete) {
-        const pathToDelete = noteToDelete.storagePath || noteToDelete.pdfUrl;
-        if (pathToDelete) {
-          await deleteFileFromStorage(pathToDelete);
+    if (!targetStudent) return;
+
+    const subjectNotes = targetStudent.notes[subject] || [];
+    const noteToDelete = subjectNotes.find((n) => n.id === noteId);
+    if (!noteToDelete) return;
+
+    const bucket = noteToDelete.bucket || "academy-connect-files";
+    const storagePath = noteToDelete.storagePath || noteToDelete.pdfUrl;
+
+    console.log(`[Storage Deletion Log] Attempting to delete note PDF. Bucket: ${bucket}, StoragePath: ${storagePath}`);
+
+    if (storagePath && !storagePath.startsWith("data:") && !storagePath.startsWith("http://") && !storagePath.startsWith("https://")) {
+      try {
+        const { data, error } = await supabase.storage.from(bucket).remove([storagePath]);
+        console.log(`[Storage Deletion Log] Response:`, data);
+        
+        if (error) {
+          console.error(`[Storage Deletion Log] Error:`, error);
+          throw new Error(`Supabase Storage deletion failed: ${error.message || error}`);
         }
+      } catch (storageErr: any) {
+        console.error(`[Storage Deletion Log] Deletion failed completely:`, storageErr);
+        throw new Error(`Failed to delete PDF from storage. Database record was preserved. Error: ${storageErr.message || storageErr}`);
       }
+    } else {
+      console.log(`[Storage Deletion Log] Note uses offline/base64 fallback or has no valid storagePath.`);
     }
 
-    let updated: Student | null = null;
-    setStudents((prev) =>
-      prev.map((s) => {
-        if (s.id === studentId) {
-          const subjectNotes = s.notes[subject] || [];
-          updated = {
-            ...s,
-            notes: {
-              ...s.notes,
-              [subject]: subjectNotes.filter((n) => n.id !== noteId),
-            },
-          };
-          return updated;
-        }
-        return s;
-      })
-    );
-    setTimeout(async () => {
-      if (updated) await saveStudentDoc(updated);
-    }, 50);
+    // Only after successful deletion, remove the Firestore/database document
+    const updated = {
+      ...targetStudent,
+      notes: {
+        ...targetStudent.notes,
+        [subject]: subjectNotes.filter((n) => n.id !== noteId),
+      },
+    };
+
+    setStudents((prev) => prev.map((s) => (s.id === studentId ? updated : s)));
+    
+    try {
+      await saveStudentDoc(updated);
+      console.log(`[Storage Deletion Log] Successfully removed note from Firestore.`);
+    } catch (dbErr: any) {
+      console.error(`[Storage Deletion Log] Failed to update Firestore database document:`, dbErr);
+      throw new Error(`PDF was deleted from storage, but database update failed: ${dbErr.message || dbErr}`);
+    }
   };
 
   // Toggle note complete state

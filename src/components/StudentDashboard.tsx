@@ -63,6 +63,7 @@ import { subscribeToAnnouncements, saveStudentDoc } from "../lib/firestoreServic
 import { uploadReportToStorage } from "../lib/storageService";
 import PdfViewer from "./PdfViewer";
 import { getPdfDownloadUrl } from "../lib/pdfService";
+import { supabase } from "../lib/supabaseClient";
 
 interface StudentDashboardProps {
   student: Student;
@@ -105,7 +106,7 @@ export function generateSubjectPdfReport(student: Student, subject: string, note
   doc.setFont("helvetica", "normal");
   doc.setFontSize(9);
   doc.text(`Generated on: ${currentDate}`, 14, 29);
-  doc.text(`App Version: 3.4.0`, 14, 34);
+  doc.text(`App Version: 3.5.0`, 14, 34);
 
   // Student & Subject Info Section
   doc.setTextColor(15, 23, 42); // slate-900
@@ -1447,6 +1448,8 @@ export function StudentMyTab({
   const [editingRemarkId, setEditingRemarkId] = useState<string | null>(null);
   const [remarkDrafts, setRemarkDrafts] = useState<Record<string, string>>({});
   const [activePreviewPdf, setActivePreviewPdf] = useState<{ url: string; title: string } | null>(null);
+  const [downloadingNoteId, setDownloadingNoteId] = useState<string | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<number>(0);
 
   React.useEffect(() => {
     if (initialSubject) {
@@ -1503,25 +1506,168 @@ export function StudentMyTab({
 
   const handleDownloadPdf = async (note: ChapterNote) => {
     if (!note.pdfUrl) return;
+    if (downloadingNoteId) return; // Prevent concurrent/duplicate downloads
+    
+    setDownloadingNoteId(note.id);
+    setDownloadProgress(0);
+    
+    let url = note.pdfUrl;
+    let fileName = note.pdfFileName || note.fileName || `${note.chapterName.replace(/\s+/g, "_")}.pdf`;
+    if (!fileName.endsWith(".pdf")) fileName += ".pdf";
+
+    // Handle inline Base64 data URLs
+    if (url.startsWith("data:")) {
+      try {
+        setDownloadProgress(20);
+        const arr = url.split(",");
+        const mimeMatch = arr[0].match(/:(.*?);/);
+        const mime = mimeMatch ? mimeMatch[1] : "application/pdf";
+        const bstr = atob(arr[1]);
+        let n = bstr.length;
+        const u8arr = new Uint8Array(n);
+        while (n--) {
+          u8arr[n] = bstr.charCodeAt(n);
+        }
+        setDownloadProgress(60);
+        const blob = new Blob([u8arr], { type: mime });
+        
+        // Verify PDF Header
+        const headerBytes = new Uint8Array(await blob.slice(0, 5).arrayBuffer());
+        const headerString = String.fromCharCode(...headerBytes);
+        if (headerString !== "%PDF-") {
+          throw new Error("Invalid PDF header detected in Base64 source.");
+        }
+        setDownloadProgress(100);
+        
+        const blobUrl = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = blobUrl;
+        link.download = fileName;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(blobUrl);
+      } catch (err: any) {
+        console.error("Error parsing Base64 PDF:", err);
+        alert(`Failed to parse and download Base64 PDF: ${err.message || err}`);
+      } finally {
+        setDownloadingNoteId(null);
+        setDownloadProgress(0);
+      }
+      return;
+    }
+
+    // Handle Supabase Storage/Firebase Paths
+    const bucket = note.bucket || "academy-connect-files";
+    const storagePath = note.storagePath || note.pdfUrl;
+    let resolvedUrl = "";
+
     try {
-      let url = note.pdfUrl;
-      if (!url.startsWith("data:")) {
-        // Resolve path to direct secure Firebase download URL
-        url = await getPdfDownloadUrl(url);
+      setDownloadProgress(10);
+      // Try to generate signed URL
+      const { data, error } = await supabase.storage.from(bucket).createSignedUrl(storagePath, 60);
+      if (error) {
+        throw error;
+      }
+      resolvedUrl = data?.signedUrl || "";
+    } catch (signedUrlError) {
+      console.warn("Failed generating signed URL. Falling back to getPublicUrl.", signedUrlError);
+      try {
+        const { data } = supabase.storage.from(bucket).getPublicUrl(storagePath);
+        resolvedUrl = data?.publicUrl || "";
+      } catch (publicUrlError) {
+        console.error("Fallback to public URL failed too:", publicUrlError);
+      }
+    }
+
+    if (!resolvedUrl) {
+      alert("Error: Could not resolve download URL for this chapter PDF note.");
+      setDownloadingNoteId(null);
+      setDownloadProgress(0);
+      return;
+    }
+
+    try {
+      setDownloadProgress(30);
+      const response = await fetch(resolvedUrl);
+      if (!response.ok) {
+        throw new Error(`Server returned HTTP status ${response.status}`);
       }
       
-      const link = document.createElement("a");
-      link.href = url;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      link.download = `${note.chapterName.replace(/\s+/g, "_")}.pdf`;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-    } catch (e) {
-      console.error("Error downloading PDF:", e);
-      // Fallback: try opening it
-      window.open(note.pdfUrl, "_blank", "noopener,noreferrer");
+      const contentLength = response.headers.get("content-length");
+      const total = contentLength ? parseInt(contentLength, 10) : 0;
+      
+      const reader = response.body?.getReader();
+      if (!reader) {
+        // Fallback if reader streams not supported
+        const blob = await response.blob();
+        
+        // Verify PDF Header
+        const headerBytes = new Uint8Array(await blob.slice(0, 5).arrayBuffer());
+        const headerString = String.fromCharCode(...headerBytes);
+        if (headerString !== "%PDF-") {
+          throw new Error("Downloaded file is invalid (missing %PDF- header).");
+        }
+        
+        const blobUrl = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = blobUrl;
+        link.download = fileName;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(blobUrl);
+      } else {
+        let receivedLength = 0;
+        const chunks = [];
+        while(true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          receivedLength += value.length;
+          if (total > 0) {
+            const progress = Math.round((receivedLength / total) * 100);
+            setDownloadProgress(Math.min(99, Math.max(30, progress)));
+          }
+        }
+        
+        const blob = new Blob(chunks, { type: "application/pdf" });
+        
+        // Verify PDF Header
+        const headerBytes = new Uint8Array(await blob.slice(0, 5).arrayBuffer());
+        const headerString = String.fromCharCode(...headerBytes);
+        if (headerString !== "%PDF-") {
+          throw new Error("Downloaded file has invalid PDF signature header: " + headerString);
+        }
+        
+        setDownloadProgress(100);
+        
+        const blobUrl = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = blobUrl;
+        link.download = fileName;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(blobUrl);
+      }
+    } catch (downloadError: any) {
+      console.error("Direct download stream failed. Attempting window-open fallback.", downloadError);
+      try {
+        const link = document.createElement("a");
+        link.href = resolvedUrl;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.download = fileName;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      } catch (fallbackError) {
+        window.open(resolvedUrl, "_blank", "noopener,noreferrer");
+      }
+    } finally {
+      setDownloadingNoteId(null);
+      setDownloadProgress(0);
     }
   };
 
@@ -1606,7 +1752,7 @@ export function StudentMyTab({
                     className="rounded-xl bg-blue-50 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-950/70 px-3 py-1.5 text-xs font-bold text-blue-600 dark:text-blue-400 border border-blue-100 dark:border-blue-900/40 flex items-center gap-1.5 cursor-pointer transition active:scale-95"
                     title="Generate Subject PDF Report"
                   >
-                    <Download className="w-3.5 h-3.5" />
+                    <FileText className="w-3.5 h-3.5" />
                     <span className="hidden min-[400px]:inline">Report</span>
                   </button>
                   <div className="rounded-xl bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-bold text-slate-600 dark:text-slate-400 border border-slate-100 dark:border-slate-850/60 flex items-center gap-1.5">
@@ -1666,15 +1812,22 @@ export function StudentMyTab({
                           <span>View</span>
                         </button>
 
-                        <button
-                          type="button"
-                          onClick={() => handleDownloadPdf(note)}
-                          className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-[10px] font-bold hover:bg-emerald-50 dark:hover:bg-emerald-950 hover:text-emerald-600 dark:hover:text-emerald-400 transition-all cursor-pointer"
-                          title="Download PDF"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                          <span>Download</span>
-                        </button>
+                        {downloadingNoteId === note.id ? (
+                          <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 text-[10px] font-bold border border-emerald-100 dark:border-emerald-900/50">
+                            <span className="w-3 h-3 border-2 border-emerald-600 border-t-transparent rounded-full animate-spin" />
+                            <span>{downloadProgress}%</span>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadPdf(note)}
+                            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-[10px] font-bold hover:bg-emerald-50 dark:hover:bg-emerald-950 hover:text-emerald-600 dark:hover:text-emerald-400 transition-all cursor-pointer"
+                            title="Download PDF"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>Download</span>
+                          </button>
+                        )}
 
                         <button
                           onClick={() => {

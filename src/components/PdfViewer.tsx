@@ -146,6 +146,101 @@ export default function PdfViewer({ url, title, onClose }: PdfViewerProps) {
   const [statusText, setStatusText] = useState<string>("Initializing...");
   const [error, setError] = useState<string | null>(null);
   const [scale, setScale] = useState(1.2);
+  const [transform, setTransform] = useState({ scale: 1, x: 0, y: 0 });
+  const touchStartRef = useRef<{
+    distance: number;
+    scale: number;
+    x: number;
+    y: number;
+    center: { x: number; y: number };
+  } | null>(null);
+  const lastTapRef = useRef<number>(0);
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (scale <= 1.25) {
+      setTransform({ scale: 1, x: 0, y: 0 });
+    }
+  }, [scale]);
+
+  const onTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2) {
+      const t1 = e.touches[0];
+      const t2 = e.touches[1];
+      const dist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+      const centerX = (t1.clientX + t2.clientX) / 2;
+      const centerY = (t1.clientY + t2.clientY) / 2;
+      touchStartRef.current = {
+        distance: dist,
+        scale: scale,
+        x: transform.x,
+        y: transform.y,
+        center: { x: centerX, y: centerY }
+      };
+    } else if (e.touches.length === 1) {
+      const t = e.touches[0];
+      touchStartRef.current = {
+        distance: 0,
+        scale: scale,
+        x: transform.x,
+        y: transform.y,
+        center: { x: t.clientX, y: t.clientY }
+      };
+      
+      const now = Date.now();
+      if (now - lastTapRef.current < 300) {
+        if (scale > 1.25) {
+          setScale(1.2);
+          setTransform({ scale: 1, x: 0, y: 0 });
+        } else {
+          setScale(2.4);
+          setTransform({ scale: 1, x: 0, y: 0 });
+        }
+      }
+      lastTapRef.current = now;
+    }
+  };
+
+  const onTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (!touchStartRef.current) return;
+
+    if (e.touches.length === 2 && touchStartRef.current.distance > 0) {
+      e.preventDefault();
+      const t1 = e.touches[0];
+      const t2 = e.touches[1];
+      const dist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+      const factor = dist / touchStartRef.current.distance;
+      
+      setTransform(prev => ({
+        ...prev,
+        scale: factor
+      }));
+    } else if (e.touches.length === 1 && touchStartRef.current.distance === 0) {
+      if (scale > 1.25) {
+        const t = e.touches[0];
+        const dx = t.clientX - touchStartRef.current.center.x;
+        const dy = t.clientY - touchStartRef.current.center.y;
+        
+        setTransform(prev => ({
+          ...prev,
+          x: touchStartRef.current!.x + dx,
+          y: touchStartRef.current!.y + dy
+        }));
+      }
+    }
+  };
+
+  const onTouchEnd = () => {
+    if (!touchStartRef.current) return;
+    
+    if (touchStartRef.current.distance > 0 && transform.scale !== 1) {
+      const finalScale = scale * transform.scale;
+      setScale(Math.min(Math.max(0.6, finalScale), 4.0));
+      setTransform(prev => ({ ...prev, scale: 1 }));
+    }
+    touchStartRef.current = null;
+  };
+
   const [resolvedUrl, setResolvedUrl] = useState<string>("");
   const [retryTrigger, setRetryTrigger] = useState(0);
 
@@ -383,7 +478,19 @@ export default function PdfViewer({ url, title, onClose }: PdfViewerProps) {
         )}
 
         {!loading && !error && pdf && (
-          <div className="w-full max-w-3xl flex flex-col gap-2">
+          <div
+            ref={containerRef}
+            onTouchStart={onTouchStart}
+            onTouchMove={onTouchMove}
+            onTouchEnd={onTouchEnd}
+            style={{
+              transform: `scale(${transform.scale}) translate(${transform.x}px, ${transform.y}px)`,
+              transformOrigin: "center top",
+              transition: touchStartRef.current ? "none" : "transform 0.1s ease-out",
+              touchAction: scale > 1.25 || transform.scale !== 1 ? "none" : "pan-y"
+            }}
+            className="w-full max-w-3xl flex flex-col gap-2"
+          >
             {Array.from({ length: pdf.numPages }, (_, i) => (
               <PdfPage key={i + 1} pdf={pdf} pageNum={i + 1} scale={scale} />
             ))}

@@ -379,6 +379,14 @@ export default function SubjectNotes({
 
       {/* Chapters Sorted alphabetically */}
       <div className="flex flex-col gap-3.5 mt-1 animate-fadeIn" id="notes-list-container">
+        {error && !isAdding && (
+          <div className="p-3.5 bg-rose-50 dark:bg-rose-950/20 border border-rose-150/40 rounded-xl text-rose-800 dark:text-rose-300 text-xs font-bold flex items-center justify-between gap-2">
+            <span>{error}</span>
+            <button type="button" onClick={() => setError("")} className="text-rose-400 hover:text-rose-600 cursor-pointer">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
         {sortedNotes.length > 0 ? (
           sortedNotes.map((note) => {
             return (
@@ -424,9 +432,14 @@ export default function SubjectNotes({
                   {/* Delete note */}
                   {isAdmin && (
                     <button
-                      onClick={() => {
+                      onClick={async () => {
                         if (confirm("Are you sure you want to delete this chapter PDF note?")) {
-                          onDeleteNote(note.id);
+                          try {
+                            setError("");
+                            await onDeleteNote(note.id);
+                          } catch (err: any) {
+                            setError(err.message || "Failed to delete PDF note");
+                          }
                         }
                       }}
                       className="p-2 bg-slate-50 hover:bg-rose-50 text-slate-400 hover:text-rose-600 dark:bg-slate-800 dark:hover:bg-rose-950/20 rounded-xl transition-all border border-slate-100 dark:border-slate-800 cursor-pointer"
